@@ -8,12 +8,90 @@ date: "2026-11-24"
 knitr::opts_chunk$set(echo = TRUE)
 ```
 
-## Data cleaning 
+## Data cleaning
 
-Extra relevant rows (living counties&stages and working state
+Extra relevant rows (living and working counties&stages) for research question
 
-```{r cars}
-summary(cars)
+```{r}
+library(dplyr)
+library(readr)
+library(readxl)
+library(stringr)
+
+# 1. Check files in current directory and read the Excel file directly
+print(list.files())
+
+# Change the filename below if yours is named "table1-2016-2020_4.xlsx"
+excel_file <- "table1-2016-2020.xlsx"
+
+raw_df <- read_excel(
+  excel_file,
+  sheet = "Table 1",
+  skip = 7,
+  col_types = "text"
+)
+
+# 2. Clean columns by position (1-10), drop header/footnote rows, and standardize 5-digit County FIPS
+flows_clean <- raw_df %>%
+  transmute(
+    orig_state_raw   = .[[1]],
+    orig_county_raw  = .[[2]],
+    orig_state_name  = .[[3]],
+    orig_county_name = .[[4]],
+    dest_state_raw   = .[[5]],
+    dest_county_raw  = .[[6]],
+    dest_state_name  = .[[7]],
+    dest_county_name = .[[8]],
+    weight           = suppressWarnings(as.numeric(.[[9]])),
+    moe              = suppressWarnings(as.numeric(.[[10]]))
+  ) %>%
+  filter(!is.na(weight), weight > 0) %>%
+  mutate(
+    orig_state    = str_sub(str_pad(str_trim(orig_state_raw), 2, pad = "0"), -2, -1),
+    orig_county_3 = str_pad(str_trim(orig_county_raw), 3, pad = "0"),
+    orig_county   = paste0(orig_state, orig_county_3),
+    dest_state    = str_sub(str_pad(str_trim(dest_state_raw), 3, pad = "0"), -2, -1),
+    dest_county_3 = str_pad(str_trim(dest_county_raw), 3, pad = "0"),
+    dest_county   = paste0(dest_state, dest_county_3)
+  )
+
+# 3. Filter to NY, NJ, CT (add "42" if you also include PA)
+metro_states <- c("36", "34", "09")
+
+ny_flows <- flows_clean %>%
+  filter(orig_state %in% metro_states & dest_state %in% metro_states)
+
+# 4. Build Gephi edges & nodes CSVs in your working directory
+edges_gephi <- ny_flows %>%
+  transmute(
+    Source      = orig_county,
+    Target      = dest_county,
+    Weight      = weight,
+    Type        = "Directed",
+    Cross_State = if_else(orig_state != dest_state, "Cross-State", "Within-State")
+  )
+
+orig_nodes <- ny_flows %>%
+  transmute(
+    Id         = orig_county,
+    Label      = paste0(orig_county_name, ", ", orig_state_name),
+    State_FIPS = orig_state,
+    State_Name = orig_state_name
+  )
+
+dest_nodes <- ny_flows %>%
+  transmute(
+    Id         = dest_county,
+    Label      = paste0(dest_county_name, ", ", dest_state_name),
+    State_FIPS = dest_state,
+    State_Name = dest_state_name
+  )
+
+nodes_gephi <- bind_rows(orig_nodes, dest_nodes) %>%
+  distinct(Id, .keep_all = TRUE)
+
+write_csv(edges_gephi, "communting_edges.csv")
+write_csv(nodes_gephi, "communting_nodes.csv")
 ```
 
 ## Including Plots
