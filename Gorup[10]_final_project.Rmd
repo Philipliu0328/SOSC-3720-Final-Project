@@ -10,7 +10,7 @@ knitr::opts_chunk$set(echo = TRUE)
 
 ## Data cleaning
 
-Extra relevant rows (living and working counties&stages) for research question
+Extra relevant rows (living and working counties&stages) in only NY, NJ and Connecticut region for research question
 
 ```{r}
 library(dplyr)
@@ -94,12 +94,623 @@ write_csv(edges_gephi, "communting_edges.csv")
 write_csv(nodes_gephi, "communting_nodes.csv")
 ```
 
-## Including Plots
+## Data analysis 
 
 You can also embed plots, for example:
 
-```{r pressure, echo=FALSE}
-plot(pressure)
+```{r}
+
+```
+
+```{r}
+
+```
+
+```{r}
+
 ```
 
 Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+```{r}
+library(dplyr)
+library(readr)
+library(igraph)
+
+# 1. Load nodes and edges
+nodes <- read_csv("communting_nodes.csv", show_col_types = FALSE) %>%
+  mutate(Id = as.character(Id))
+
+edges <- read_csv("communting_edges.csv", show_col_types = FALSE) %>%
+  mutate(
+    Source = as.character(Source),
+    Target = as.character(Target),
+    Weight = as.numeric(Weight)
+  )
+
+# 2. Tag within-state vs. cross-state edges using State_Name lookup
+state_lookup <- nodes %>% select(Id, State_Name)
+
+edges_tagged <- edges %>%
+  left_join(state_lookup, by = c("Source" = "Id")) %>%
+  rename(orig_state = State_Name) %>%
+  left_join(state_lookup, by = c("Target" = "Id")) %>%
+  rename(dest_state = State_Name) %>%
+  mutate(
+    boundary_type = if_else(orig_state == dest_state, "Within-State", "Cross-State"),
+    flow_scope    = if_else(Source == Target, "Self-Loop", "Inter-County")
+  )
+
+# Helper to compute worker-weighted & edge-count E-I indices
+calc_ei <- function(df) {
+  w_within <- sum(df$Weight[df$boundary_type == "Within-State"], na.rm = TRUE)
+  w_cross  <- sum(df$Weight[df$boundary_type == "Cross-State"],  na.rm = TRUE)
+  w_total  <- w_within + w_cross
+  
+  e_within <- sum(df$boundary_type == "Within-State")
+  e_cross  <- sum(df$boundary_type == "Cross-State")
+  e_total  <- e_within + e_cross
+  
+  tibble(
+    within_workers   = w_within,
+    cross_workers    = w_cross,
+    cross_share_pct  = round(w_cross / w_total * 100, 2),
+    ei_worker_weight = round((w_cross - w_within) / w_total, 4),
+    ei_edge_count    = round((e_cross - e_within) / e_total, 4)
+  )
+}
+
+cat("--- E-I Index: All Flows ---\n")
+print(calc_ei(edges_tagged))
+
+cat("\n--- E-I Index: Inter-County Flows (Source != Target) ---\n")
+print(calc_ei(edges_tagged %>% filter(flow_scope == "Inter-County")))
+
+# 3. Cluster assignment (either Louvain in R or Gephi's exported Modularity Class)
+inter_edges <- edges_tagged %>% filter(flow_scope == "Inter-County")
+
+g_inter <- graph_from_data_frame(
+  d = inter_edges %>% select(from = Source, to = Target, weight = Weight),
+  directed = TRUE,
+  vertices = nodes %>% select(name = Id, Label, State_Name)
+)
+
+g_undir <- as_undirected(
+  g_inter,
+  mode = "collapse",
+  edge.attr.comb = list(weight = "sum")
+)
+
+comm_louvain <- cluster_louvain(g_undir, weights = E(g_undir)$weight)
+
+# Optional: if you exported a Gephi nodes CSV with `Modularity Class`, join it instead:
+# gephi_nodes <- read_csv("gephi_nodes_exported.csv", show_col_types = FALSE) %>%
+#   mutate(Id = as.character(Id))
+
+boundary_df <- nodes %>%
+  mutate(cluster = membership(comm_louvain)[Id])
+
+# 4. Cross-tabulation & NMI / ARI against static State_Name boundaries
+ct <- table(State = boundary_df$State_Name, Cluster = boundary_df$cluster)
+cat("\n--- State vs. Cluster Cross-Tabulation ---\n")
+print(ct)
+
+state_num   <- as.numeric(factor(boundary_df$State_Name))
+cluster_num <- as.numeric(factor(boundary_df$cluster))
+
+nmi_val <- compare(state_num, cluster_num, method = "nmi")
+ari_val <- compare(state_num, cluster_num, method = "adjusted.rand")
+
+cat(sprintf("\nNMI: %.4f | ARI: %.4f\n", nmi_val, ari_val))
+```
+
+```{r}
+library(dplyr)
+library(readr)
+library(igraph)
+library(ggplot2)
+library(tidyr)
+library(scales)
+library(knitr)
+
+# 1. Load nodes and edges
+nodes <- read_csv("communting_nodes.csv", show_col_types = FALSE) %>%
+  mutate(Id = as.character(Id))
+
+edges <- read_csv("communting_edges.csv", show_col_types = FALSE) %>%
+  mutate(
+    Source = as.character(Source),
+    Target = as.character(Target),
+    Weight = as.numeric(Weight)
+  )
+
+# 2. Tag within-state vs. cross-state edges using State_Name lookup
+state_lookup <- nodes %>% select(Id, State_Name)
+label_lookup <- nodes %>% select(Id, Label)
+
+edges_tagged <- edges %>%
+  left_join(state_lookup, by = c("Source" = "Id")) %>%
+  rename(orig_state = State_Name) %>%
+  left_join(state_lookup, by = c("Target" = "Id")) %>%
+  rename(dest_state = State_Name) %>%
+  left_join(label_lookup, by = c("Source" = "Id")) %>%
+  rename(orig_label = Label) %>%
+  left_join(label_lookup, by = c("Target" = "Id")) %>%
+  rename(dest_label = Label) %>%
+  mutate(
+    boundary_type = if_else(orig_state == dest_state, "Within-State", "Cross-State"),
+    flow_scope    = if_else(Source == Target, "Self-Loop", "Inter-County")
+  )
+
+# Helper to compute worker-weighted & edge-count E-I indices
+calc_ei <- function(df, scope_label) {
+  w_within <- sum(df$Weight[df$boundary_type == "Within-State"], na.rm = TRUE)
+  w_cross  <- sum(df$Weight[df$boundary_type == "Cross-State"],  na.rm = TRUE)
+  w_total  <- w_within + w_cross
+  
+  e_within <- sum(df$boundary_type == "Within-State")
+  e_cross  <- sum(df$boundary_type == "Cross-State")
+  e_total  <- e_within + e_cross
+  
+  tibble(
+    Scope            = scope_label,
+    Within_Workers   = w_within,
+    Cross_Workers    = w_cross,
+    Within_Share_Pct = round(w_within / w_total * 100, 2),
+    Cross_Share_Pct  = round(w_cross / w_total * 100, 2),
+    EI_Worker        = round((w_cross - w_within) / w_total, 4),
+    EI_Edge          = round((e_cross - e_within) / e_total, 4)
+  )
+}
+
+ei_table <- bind_rows(
+  calc_ei(edges_tagged, "All Flows (incl. Self-Loops)"),
+  calc_ei(edges_tagged %>% filter(flow_scope == "Inter-County"), "Inter-County Flows (Source != Target)")
+)
+
+# Elegant formatted console / Rmd table
+ei_pretty <- ei_table %>%
+  mutate(
+    Within_Workers   = comma(Within_Workers),
+    Cross_Workers    = comma(Cross_Workers),
+    Within_Share_Pct = sprintf("%.2f%%", Within_Share_Pct),
+    Cross_Share_Pct  = sprintf("%.2f%%", Cross_Share_Pct),
+    EI_Worker        = sprintf("%.4f", EI_Worker),
+    EI_Edge          = sprintf("%.4f", EI_Edge)
+  )
+
+cat("\n--- Formatted E-I Index Summary ---\n")
+print(kable(ei_pretty, format = "pipe", align = c("l", "r", "r", "r", "r", "r", "r")))
+
+# 3. Louvain clustering on collapsed undirected inter-county graph
+inter_edges <- edges_tagged %>% filter(flow_scope == "Inter-County")
+
+g_inter <- graph_from_data_frame(
+  d = inter_edges %>% select(from = Source, to = Target, weight = Weight),
+  directed = TRUE,
+  vertices = nodes %>% select(name = Id, Label, State_Name)
+)
+
+g_undir <- as_undirected(
+  g_inter,
+  mode = "collapse",
+  edge.attr.comb = list(weight = "sum")
+)
+
+comm_louvain <- cluster_louvain(g_undir, weights = E(g_undir)$weight)
+
+boundary_df <- nodes %>%
+  mutate(cluster = paste0("Cluster ", membership(comm_louvain)[Id]))
+
+# Clean State vs. Cluster table with row totals
+ct_mat <- table(State = boundary_df$State_Name, Cluster = boundary_df$cluster)
+ct_df  <- as.data.frame.matrix(ct_mat) %>%
+  tibble::rownames_to_column("State_Name") %>%
+  mutate(Total_Units = rowSums(across(where(is.numeric))))
+
+cat("\n--- State vs. Functional Cluster Table ---\n")
+print(kable(ct_df, format = "pipe"))
+
+state_num   <- as.numeric(factor(boundary_df$State_Name))
+cluster_num <- as.numeric(factor(boundary_df$cluster))
+
+nmi_val <- compare(state_num, cluster_num, method = "nmi")
+ari_val <- compare(state_num, cluster_num, method = "adjusted.rand")
+cat(sprintf("\nBoundary Alignment -> NMI: %.4f | ARI: %.4f\n", nmi_val, ari_val))
+
+# -------------------------------------------------------------------------
+# 4. VISUALISATIONS
+# -------------------------------------------------------------------------
+
+# Viz A: Within-State vs. Cross-State Worker Share & E-I Index
+ei_plot_df <- ei_table %>%
+  select(Scope, Within_Share_Pct, Cross_Share_Pct, EI_Worker) %>%
+  pivot_longer(cols = c(Within_Share_Pct, Cross_Share_Pct), names_to = "Type", values_to = "Share") %>%
+  mutate(
+    Type = recode(Type, Within_Share_Pct = "Within-State", Cross_Share_Pct = "Cross-State"),
+    Scope = factor(Scope, levels = rev(unique(Scope)))
+  )
+
+p_ei <- ggplot(ei_plot_df, aes(x = Scope, y = Share, fill = Type)) +
+  geom_col(width = 0.55) +
+  geom_text(
+    aes(label = sprintf("%.1f%%", Share)),
+    position = position_stack(vjust = 0.5),
+    color = "white", fontface = "bold", size = 3.5
+  ) +
+  geom_text(
+    data = ei_table %>% mutate(Scope = factor(Scope, levels = rev(unique(Scope)))),
+    aes(x = Scope, y = 102, label = sprintf("E–I: %.3f", EI_Worker), fill = NULL),
+    hjust = 0, fontface = "bold", size = 3.5, color = "#1E293B"
+  ) +
+  coord_flip() +
+  ylim(0, 122) +
+  scale_fill_manual(values = c("Within-State" = "#1E3A8A", "Cross-State" = "#D97706")) +
+  labs(
+    title = "State Boundary Containment vs. Cross-Border Commuting",
+    subtitle = "Worker-weighted shares and External–Internal (E–I) index across flow scopes",
+    x = NULL, y = "Share of Total Workers (%)", fill = "Flow Type"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+
+print(p_ei)
+
+# Viz B: Heatmap of Static State_Name vs. Louvain Clusters
+# heat_df <- as.data.frame(ct_mat)
+# p_heat <- ggplot(heat_df, aes(x = Cluster, y = State, fill = Freq)) +
+#   geom_tile(color = "white", linewidth = 1) +
+#   geom_text(aes(label = Freq), fontface = "bold", size = 4, color = "#0F172A") +
+#   scale_fill_gradient(low = "#EFF6FF", high = "#2563EB") +
+#   labs(
+#     title = "Static State Boundaries vs. Detected Functional Clusters",
+#     subtitle = sprintf("NMI = %.4f | ARI = %.4f (sub-regional clusters divide states)", nmi_val, ari_val),
+#     x = "Louvain Functional Cluster", y = "Static State Boundary", fill = "Units"
+#   ) +
+#   theme_minimal(base_size = 11) +
+#   theme(panel.grid = element_blank(), axis.text.x = element_text(angle = 20, hjust = 1))
+# 
+# print(p_heat)
+
+
+```
+
+```{r}
+library(igraph)
+
+nodes <- read.csv(
+  "communting_nodes.csv",
+  colClasses = "character"
+)
+
+edges <- read.csv(
+  "communting_edges.csv",
+  colClasses = "character"
+)
+
+edges$Weight <- as.numeric(edges$Weight)
+edges <- subset(
+  edges,
+  Source != Target &
+    !is.na(Weight) &
+    Weight > 0
+)
+
+# Keep only edges whose endpoints exist in nodes
+edges <- subset(
+  edges,
+  Source %in% nodes$Id &
+    Target %in% nodes$Id
+)
+vertices <- nodes[, c(
+  "Id", "Label", "State_Name"
+)]
+
+g <- graph_from_data_frame(
+  d = edges,
+  directed = TRUE,
+  vertices = vertices
+)
+
+E(g)$weight <- E(g)$Weight
+state_codes <- as.integer(
+  factor(V(g)$State_Name)
+)
+
+r_unweighted <- assortativity_nominal(
+  g,
+  types = state_codes,
+  directed = TRUE
+)
+
+print(r_unweighted)
+# Obtain edge endpoint states
+edge_ends <- ends(g, E(g), names = FALSE)
+
+source_states <- V(g)$State_Name[edge_ends[, 1]]
+target_states <- V(g)$State_Name[edge_ends[, 2]]
+
+# Weighted state-to-state mixing matrix
+mixing <- xtabs(
+  E(g)$weight ~ source_states + target_states
+)
+
+# Normalize by total commuting volume
+e <- mixing / sum(mixing)
+
+# Origin and destination marginal shares
+a <- rowSums(e)
+b <- colSums(e)
+
+# Weighted categorical assortativity
+r_weighted <- (
+  sum(diag(e)) - sum(a * b)
+) / (
+  1 - sum(a * b)
+)
+
+print(r_weighted)
+print(mixing)
+cross_state <- source_states != target_states
+
+cross_state_ratio <- sum(
+  E(g)$weight[cross_state]
+) / sum(E(g)$weight)
+
+within_state_ratio <- 1 - cross_state_ratio
+
+cat(
+  "Cross-state commuting:",
+  round(cross_state_ratio * 100, 2),
+  "%\n"
+)
+
+cat(
+  "Within-state commuting:",
+  round(within_state_ratio * 100, 2),
+  "%\n"
+)
+```
+
+```{r}
+
+
+
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(igraph)
+
+# 2. IMPORT DATA
+nodes <- read.csv(
+  "communting_nodes.csv",
+  colClasses = "character"
+)
+
+edges <- read.csv(
+  "communting_edges.csv",
+  colClasses = "character"
+)
+
+edges$Weight <- as.numeric(edges$Weight)
+
+# 3. PREPARE COMMUTING DATA
+commuting <- edges %>%
+  filter(
+    Source != Target,
+    !is.na(Weight),
+    Weight > 0
+  ) %>%
+  left_join(
+    nodes %>% select(Id, State_Name),
+    by = c("Source" = "Id")
+  ) %>%
+  rename(Residence_State = State_Name) %>%
+  left_join(
+    nodes %>% select(Id, State_Name),
+    by = c("Target" = "Id")
+  ) %>%
+  rename(Workplace_State = State_Name) %>%
+  filter(
+    !is.na(Residence_State),
+    !is.na(Workplace_State)
+  )
+
+# =====================================================
+# GRAPH 1: STATE-TO-STATE COMMUTING HEATMAP
+# =====================================================
+
+state_flows <- commuting %>%
+  group_by(Residence_State, Workplace_State) %>%
+  summarise(
+    Commuters = sum(Weight),
+    .groups = "drop"
+  ) %>%
+  group_by(Residence_State) %>%
+  mutate(
+    Percentage = 100 * Commuters / sum(Commuters)
+  ) %>%
+  ungroup()
+
+heatmap <- ggplot(
+  state_flows,
+  aes(
+    x = Workplace_State,
+    y = Residence_State,
+    fill = Percentage
+  )
+) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(
+    aes(label = paste0(round(Percentage, 1), "%")),
+    size = 5
+  ) +
+  scale_fill_gradient(
+    low = "white",
+    high = "steelblue4"
+  ) +
+  labs(
+    title = "State-to-State Commuting Flows",
+    x = "Workplace State",
+    y = "Residence State",
+    fill = "Percentage (%)"
+  ) +
+  theme_minimal()
+
+print(heatmap)
+
+# =====================================================
+# GRAPH 2: CROSS-STATE COMMUTING BAR CHART
+# =====================================================
+
+cross_state <- commuting %>%
+  group_by(Residence_State) %>%
+  summarise(
+    Total = sum(Weight),
+    Cross_State = sum(
+      Weight[Residence_State != Workplace_State]
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Cross_State_Percentage = 100 * Cross_State / Total
+  )
+
+bar_chart <- ggplot(
+  cross_state,
+  aes(
+    x = Residence_State,
+    y = Cross_State_Percentage,
+    fill = Residence_State
+  )
+) +
+  geom_col(width = 0.6) +
+  geom_text(
+    aes(label = paste0(
+      round(Cross_State_Percentage, 1), "%"
+    )),
+    vjust = -0.5
+  ) +
+  scale_y_continuous(
+    limits = c(
+      0,
+      max(cross_state$Cross_State_Percentage) * 1.2
+    )
+  ) +
+  labs(
+    title = "Cross-State Commuting by Residence State",
+    x = "Residence State",
+    y = "Cross-State Commuting (%)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(bar_chart)
+
+# =====================================================
+# GRAPH 3: STATE ASSORTATIVITY COMPARISON
+# =====================================================
+
+# Build directed network
+g <- graph_from_data_frame(
+  commuting %>%
+    select(Source, Target, Weight),
+  directed = TRUE,
+  vertices = nodes %>%
+    rename(name = Id)
+)
+
+E(g)$weight <- E(g)$Weight
+
+# Unweighted assortativity
+state_codes <- as.integer(
+  factor(V(g)$State_Name)
+)
+
+r_unweighted <- assortativity_nominal(
+  g,
+  types = state_codes,
+  directed = TRUE
+)
+
+# Weighted assortativity
+states <- sort(unique(nodes$State_Name))
+
+mixing <- xtabs(
+  Weight ~ Residence_State + Workplace_State,
+  data = commuting
+)
+
+mixing <- mixing[states, states]
+
+e <- mixing / sum(mixing)
+
+a <- rowSums(e)
+b <- colSums(e)
+
+r_weighted <- (
+  sum(diag(e)) - sum(a * b)
+) / (
+  1 - sum(a * b)
+)
+
+# Prepare results
+assortativity_results <- data.frame(
+  Measure = c("Unweighted", "Weighted"),
+  Score = c(r_unweighted, r_weighted)
+)
+
+# Create bar chart
+assort_chart <- ggplot(
+  assortativity_results,
+  aes(x = Measure, y = Score, fill = Measure)
+) +
+  geom_col(width = 0.55) +
+  geom_text(
+    aes(label = round(Score, 3)),
+    vjust = -0.5,
+    size = 5
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "State-Based Assortativity",
+    x = "Assortativity Measure",
+    y = "Assortativity Coefficient"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(assort_chart)
+
+# =====================================================
+# SAVE ALL THREE GRAPHS
+# =====================================================
+
+ggsave(
+  "state_commuting_heatmap.png",
+  heatmap,
+  width = 8,
+  height = 6
+)
+
+ggsave(
+  "cross_state_bar_chart.png",
+  bar_chart,
+  width = 8,
+  height = 6
+)
+
+ggsave(
+  "assortativity_chart.png",
+  assort_chart,
+  width = 8,
+  height = 6
+)
+
+# PRINT RESULTS
+print(state_flows)
+print(cross_state)
+print(assortativity_results)
+```
