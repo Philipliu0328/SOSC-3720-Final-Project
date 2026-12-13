@@ -12,7 +12,9 @@ knitr::opts_chunk$set(echo = TRUE)
 
 Extra relevant rows (living and working counties&stages) in only NY, NJ and Connecticut region for research question
 
-##Note Some library may need to manually install in R package to run the corresponding library
+Note:
+
+Some library may need to manually install in R package to run the corresponding library
 
 ```{r}
 library(dplyr)
