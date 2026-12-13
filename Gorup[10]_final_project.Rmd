@@ -8,22 +8,578 @@ date: "2026-11-24"
 knitr::opts_chunk$set(echo = TRUE)
 ```
 
-## R Markdown
+## Data cleaning
 
-This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+Extra relevant rows (living and working counties&stages) in only NY, NJ and Connecticut region for research question
 
-When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+Note:
 
-```{r cars}
-summary(cars)
+Some library may need to manually install in R package to run the corresponding library
+
+```{r}
+library(dplyr)
+library(readr)
+library(readxl)
+library(stringr)
+
+# 1. Check files in current directory and read the Excel file directly
+print(list.files())
+
+# Change the filename below if yours is named "table1-2016-2020_4.xlsx"
+excel_file <- "table1-2016-2020.xlsx"
+
+raw_df <- read_excel(
+  excel_file,
+  sheet = "Table 1",
+  skip = 7,
+  col_types = "text"
+)
+
+# 2. Clean columns by position (1-10), drop header/footnote rows, and standardize 5-digit County FIPS
+flows_clean <- raw_df %>%
+  transmute(
+    orig_state_raw   = .[[1]],
+    orig_county_raw  = .[[2]],
+    orig_state_name  = .[[3]],
+    orig_county_name = .[[4]],
+    dest_state_raw   = .[[5]],
+    dest_county_raw  = .[[6]],
+    dest_state_name  = .[[7]],
+    dest_county_name = .[[8]],
+    weight           = suppressWarnings(as.numeric(.[[9]])),
+    moe              = suppressWarnings(as.numeric(.[[10]]))
+  ) %>%
+  filter(!is.na(weight), weight > 0) %>%
+  mutate(
+    orig_state    = str_sub(str_pad(str_trim(orig_state_raw), 2, pad = "0"), -2, -1),
+    orig_county_3 = str_pad(str_trim(orig_county_raw), 3, pad = "0"),
+    orig_county   = paste0(orig_state, orig_county_3),
+    dest_state    = str_sub(str_pad(str_trim(dest_state_raw), 3, pad = "0"), -2, -1),
+    dest_county_3 = str_pad(str_trim(dest_county_raw), 3, pad = "0"),
+    dest_county   = paste0(dest_state, dest_county_3)
+  )
+
+# 3. Filter to NY, NJ, CT (add "42" if you also include PA)
+metro_states <- c("36", "34", "09")
+
+ny_flows <- flows_clean %>%
+  filter(orig_state %in% metro_states & dest_state %in% metro_states)
+
+# 4. Build Gephi edges & nodes CSVs in your working directory
+edges_gephi <- ny_flows %>%
+  transmute(
+    Source      = orig_county,
+    Target      = dest_county,
+    Weight      = weight,
+    Type        = "Directed",
+    Cross_State = if_else(orig_state != dest_state, "Cross-State", "Within-State")
+  )
+
+orig_nodes <- ny_flows %>%
+  transmute(
+    Id         = orig_county,
+    Label      = paste0(orig_county_name, ", ", orig_state_name),
+    State_FIPS = orig_state,
+    State_Name = orig_state_name
+  )
+
+dest_nodes <- ny_flows %>%
+  transmute(
+    Id         = dest_county,
+    Label      = paste0(dest_county_name, ", ", dest_state_name),
+    State_FIPS = dest_state,
+    State_Name = dest_state_name
+  )
+
+nodes_gephi <- bind_rows(orig_nodes, dest_nodes) %>%
+  distinct(Id, .keep_all = TRUE)
+
+write_csv(edges_gephi, "communting_edges.csv")
+write_csv(nodes_gephi, "communting_nodes.csv")
 ```
 
-## Including Plots
+## Data analysis
 
 You can also embed plots, for example:
 
-```{r pressure, echo=FALSE}
-plot(pressure)
+```{r}
+library(igraph)
+
+nodes <- read.csv(
+  "communting_nodes.csv",
+  colClasses = "character"
+)
+
+edges <- read.csv(
+  "communting_edges.csv",
+  colClasses = "character"
+)
+
+edges$Weight <- as.numeric(edges$Weight)
+edges <- subset(
+  edges,
+  Source != Target &
+    !is.na(Weight) &
+    Weight > 0
+)
+
+# Keep only edges whose endpoints exist in nodes
+edges <- subset(
+  edges,
+  Source %in% nodes$Id &
+    Target %in% nodes$Id
+)
+vertices <- nodes[, c(
+  "Id", "Label", "State_Name"
+)]
+
+g <- graph_from_data_frame(
+  d = edges,
+  directed = TRUE,
+  vertices = vertices
+)
+
+E(g)$weight <- E(g)$Weight
+state_codes <- as.integer(
+  factor(V(g)$State_Name)
+)
+
+r_unweighted <- assortativity_nominal(
+  g,
+  types = state_codes,
+  directed = TRUE
+)
+
+print(r_unweighted)
+# Obtain edge endpoint states
+edge_ends <- ends(g, E(g), names = FALSE)
+
+source_states <- V(g)$State_Name[edge_ends[, 1]]
+target_states <- V(g)$State_Name[edge_ends[, 2]]
+
+# Weighted state-to-state mixing matrix
+mixing <- xtabs(
+  E(g)$weight ~ source_states + target_states
+)
+
+# Normalize by total commuting volume
+e <- mixing / sum(mixing)
+
+# Origin and destination marginal shares
+a <- rowSums(e)
+b <- colSums(e)
+
+# Weighted categorical assortativity
+r_weighted <- (
+  sum(diag(e)) - sum(a * b)
+) / (
+  1 - sum(a * b)
+)
+
+print(r_weighted)
+print(mixing)
+cross_state <- source_states != target_states
+
+cross_state_ratio <- sum(
+  E(g)$weight[cross_state]
+) / sum(E(g)$weight)
+
+within_state_ratio <- 1 - cross_state_ratio
+
+cat(
+  "Cross-state commuting:",
+  round(cross_state_ratio * 100, 2),
+  "%\n"
+)
+
+cat(
+  "Within-state commuting:",
+  round(within_state_ratio * 100, 2),
+  "%\n"
+)
 ```
 
-Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+```{r}
+library(dplyr)
+library(ggplot2)
+library(tidyr)
+library(igraph)
+
+# 2. IMPORT DATA
+nodes <- read.csv(
+  "communting_nodes.csv",
+  colClasses = "character"
+)
+
+edges <- read.csv(
+  "communting_edges.csv",
+  colClasses = "character"
+)
+
+edges$Weight <- as.numeric(edges$Weight)
+
+# 3. PREPARE COMMUTING DATA
+commuting <- edges %>%
+  filter(
+    Source != Target,
+    !is.na(Weight),
+    Weight > 0
+  ) %>%
+  left_join(
+    nodes %>% select(Id, State_Name),
+    by = c("Source" = "Id")
+  ) %>%
+  rename(Residence_State = State_Name) %>%
+  left_join(
+    nodes %>% select(Id, State_Name),
+    by = c("Target" = "Id")
+  ) %>%
+  rename(Workplace_State = State_Name) %>%
+  filter(
+    !is.na(Residence_State),
+    !is.na(Workplace_State)
+  )
+
+# =====================================================
+# GRAPH 1: STATE-TO-STATE COMMUTING HEATMAP
+# =====================================================
+
+state_flows <- commuting %>%
+  group_by(Residence_State, Workplace_State) %>%
+  summarise(
+    Commuters = sum(Weight),
+    .groups = "drop"
+  ) %>%
+  group_by(Residence_State) %>%
+  mutate(
+    Percentage = 100 * Commuters / sum(Commuters)
+  ) %>%
+  ungroup()
+
+heatmap <- ggplot(
+  state_flows,
+  aes(
+    x = Workplace_State,
+    y = Residence_State,
+    fill = Percentage
+  )
+) +
+  geom_tile(color = "white", linewidth = 1) +
+  geom_text(
+    aes(label = paste0(round(Percentage, 1), "%")),
+    size = 5
+  ) +
+  scale_fill_gradient(
+    low = "white",
+    high = "steelblue4"
+  ) +
+  labs(
+    title = "State-to-State Commuting Flows",
+    x = "Workplace State",
+    y = "Residence State",
+    fill = "Percentage (%)"
+  ) +
+  theme_minimal()
+
+print(heatmap)
+
+# =====================================================
+# GRAPH 2: CROSS-STATE COMMUTING BAR CHART
+# =====================================================
+
+cross_state <- commuting %>%
+  group_by(Residence_State) %>%
+  summarise(
+    Total = sum(Weight),
+    Cross_State = sum(
+      Weight[Residence_State != Workplace_State]
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Cross_State_Percentage = 100 * Cross_State / Total
+  )
+
+bar_chart <- ggplot(
+  cross_state,
+  aes(
+    x = Residence_State,
+    y = Cross_State_Percentage,
+    fill = Residence_State
+  )
+) +
+  geom_col(width = 0.6) +
+  geom_text(
+    aes(label = paste0(
+      round(Cross_State_Percentage, 1), "%"
+    )),
+    vjust = -0.5
+  ) +
+  scale_y_continuous(
+    limits = c(
+      0,
+      max(cross_state$Cross_State_Percentage) * 1.2
+    )
+  ) +
+  labs(
+    title = "Cross-State Commuting by Residence State",
+    x = "Residence State",
+    y = "Cross-State Commuting (%)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(bar_chart)
+
+# =====================================================
+# GRAPH 3: STATE ASSORTATIVITY COMPARISON
+# =====================================================
+
+# Build directed network
+g <- graph_from_data_frame(
+  commuting %>%
+    select(Source, Target, Weight),
+  directed = TRUE,
+  vertices = nodes %>%
+    rename(name = Id)
+)
+
+E(g)$weight <- E(g)$Weight
+
+# Unweighted assortativity
+state_codes <- as.integer(
+  factor(V(g)$State_Name)
+)
+
+r_unweighted <- assortativity_nominal(
+  g,
+  types = state_codes,
+  directed = TRUE
+)
+
+# Weighted assortativity
+states <- sort(unique(nodes$State_Name))
+
+mixing <- xtabs(
+  Weight ~ Residence_State + Workplace_State,
+  data = commuting
+)
+
+mixing <- mixing[states, states]
+
+e <- mixing / sum(mixing)
+
+a <- rowSums(e)
+b <- colSums(e)
+
+r_weighted <- (
+  sum(diag(e)) - sum(a * b)
+) / (
+  1 - sum(a * b)
+)
+
+# Prepare results
+assortativity_results <- data.frame(
+  Measure = c("Unweighted", "Weighted"),
+  Score = c(r_unweighted, r_weighted)
+)
+
+# Create bar chart
+assort_chart <- ggplot(
+  assortativity_results,
+  aes(x = Measure, y = Score, fill = Measure)
+) +
+  geom_col(width = 0.55) +
+  geom_text(
+    aes(label = round(Score, 3)),
+    vjust = -0.5,
+    size = 5
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "State-Based Assortativity",
+    x = "Assortativity Measure",
+    y = "Assortativity Coefficient"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+print(assort_chart)
+
+# =====================================================
+# PRINT RESULTS
+# =====================================================
+
+print(state_flows)
+print(cross_state)
+print(assortativity_results)
+```
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r}
+library(igraph)
+library(tidyverse)
+library(ggraph)
+library(ggrepel)
+library(scales)
+```
+
+```{r}
+#--------------------------------------------------
+# Load node and edge datasets
+#--------------------------------------------------
+
+nodes <- read.csv("communting_nodes.csv")
+edges <- read.csv("communting_edges.csv")
+
+nodes$Id <- as.character(nodes$Id)
+edges$Source <- as.character(edges$Source)
+edges$Target <- as.character(edges$Target)
+
+#--------------------------------------------------
+# Remove self-loops
+#--------------------------------------------------
+
+edges_net <- edges %>%
+  filter(Source != Target)
+
+#--------------------------------------------------
+# Convert commuting flow to distance
+# Stronger flow = shorter distance
+#--------------------------------------------------
+
+edges_net$distance <- 1 / edges_net$Weight
+
+#--------------------------------------------------
+# Build directed commuting network
+#--------------------------------------------------
+
+g <- graph_from_data_frame(
+  d = edges_net,
+  vertices = nodes,
+  directed = TRUE
+)
+
+#--------------------------------------------------
+# Compute weighted betweenness centrality
+#--------------------------------------------------
+
+V(g)$betweenness <- betweenness(
+  g,
+  directed = TRUE,
+  weights = E(g)$distance,
+  normalized = TRUE
+)
+
+#--------------------------------------------------
+# Merge results
+#--------------------------------------------------
+
+bc_df <- data.frame(
+  Id = V(g)$name,
+  Betweenness = V(g)$betweenness
+)
+
+bc_df <- left_join(
+  bc_df,
+  nodes,
+  by = "Id"
+)
+
+bc_df <- bc_df %>%
+  arrange(desc(Betweenness))
+
+# View top counties
+head(bc_df, 10)
+```
+
+```{r}
+top10 <- bc_df %>%
+  slice(1:10)
+
+ggplot(
+  top10,
+  aes(
+    x = reorder(Label, Betweenness),
+    y = Betweenness
+  )
+) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 10 Counties by Betweenness Centrality",
+    subtitle = "County-to-County Commuting Network",
+    x = NULL,
+    y = "Betweenness Centrality"
+  ) +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+# Top 5 bridge counties
+top_counties <- bc_df %>%
+  slice(1:5)
+
+highlight_ids <- top_counties$Id
+
+V(g)$group <- ifelse(
+  V(g)$name %in% highlight_ids,
+  "High Betweenness",
+  "Other Counties"
+)
+
+set.seed(123)
+
+ggraph(g,
+       layout = "fr") +
+
+  geom_edge_link(
+    colour = "grey75",
+    alpha = 0.08
+  ) +
+
+  geom_node_point(
+    aes(
+      size = betweenness,
+      colour = group
+    ),
+    alpha = 0.9
+  ) +
+
+  geom_node_text(
+    aes(
+      label = ifelse(
+        name %in% highlight_ids,
+        Label,
+        ""
+      )
+    ),
+    repel = TRUE,
+    size = 3.5
+  ) +
+
+  scale_colour_manual(
+    values = c(
+      "High Betweenness" = "red",
+      "Other Counties" = "skyblue"
+    )
+  ) +
+
+  scale_size_continuous(
+    range = c(2,12)
+  ) +
+
+  theme_void() +
+
+  labs(
+    title = "Commuting Flow Network",
+    subtitle = "Node size represents betweenness centrality",
+    colour = "",
+    size = "Betweenness"
+  )
+```
