@@ -94,7 +94,7 @@ write_csv(edges_gephi, "communting_edges.csv")
 write_csv(nodes_gephi, "communting_nodes.csv")
 ```
 
-## Data analysis 
+## Data analysis
 
 You can also embed plots, for example:
 
